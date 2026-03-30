@@ -1261,10 +1261,10 @@ async fn handle_status() -> Result<(), GwsError> {
     }
 
     // Show credential source by attempting actual resolution
-    let has_token_env = std::env::var("GOOGLE_WORKSPACE_CLI_TOKEN")
+    let token_env_value = std::env::var("GOOGLE_WORKSPACE_CLI_TOKEN")
         .ok()
-        .filter(|t| !t.is_empty())
-        .is_some();
+        .filter(|t| !t.is_empty());
+    let has_token_env = token_env_value.is_some();
 
     let credential_source = if has_token_env {
         output["token_env_var"] = json!(true);
@@ -1346,6 +1346,50 @@ async fn handle_status() -> Result<(), GwsError> {
     // If we have credentials, try to get live info (user, scopes, APIs)
     // Skip all network calls and subprocess spawning in test builds
     if !cfg!(test) {
+        // When using a pre-obtained token from the environment variable, fetch
+        // user identity and granted scopes directly with that token.
+        if let Some(ref env_token) = token_env_value {
+            if let Ok(http_client) = crate::client::shared_client() {
+                // Get user info
+                if let Ok(user_resp) = http_client
+                    .get("https://www.googleapis.com/oauth2/v1/userinfo")
+                    .bearer_auth(env_token)
+                    .send()
+                    .await
+                {
+                    if user_resp.status().is_success() {
+                        output["token_valid"] = json!(true);
+                        if let Ok(user_json) = user_resp.json::<serde_json::Value>().await {
+                            if let Some(email) =
+                                user_json.get("email").and_then(|v| v.as_str())
+                            {
+                                output["user"] = json!(email);
+                            }
+                        }
+                    } else {
+                        output["token_valid"] = json!(false);
+                    }
+                }
+
+                // Get granted scopes via tokeninfo
+                let tokeninfo_url = format!(
+                    "https://oauth2.googleapis.com/tokeninfo?access_token={}",
+                    env_token
+                );
+                if let Ok(info_resp) = http_client.get(&tokeninfo_url).send().await {
+                    if let Ok(info_json) = info_resp.json::<serde_json::Value>().await {
+                        if let Some(scope_str) =
+                            info_json.get("scope").and_then(|v| v.as_str())
+                        {
+                            let scopes: Vec<&str> = scope_str.split(' ').collect();
+                            output["scopes"] = json!(scopes);
+                            output["scope_count"] = json!(scopes.len());
+                        }
+                    }
+                }
+            }
+        }
+
         let creds_json_str = if has_encrypted {
             credential_store::load_encrypted().ok()
         } else if has_plain {
